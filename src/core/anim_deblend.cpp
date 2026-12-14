@@ -333,28 +333,43 @@ uint32_t absBits(float v) {
 }
 
 // Linear-interpolation percentile of the absolute values (numpy.percentile), exact: the values are counted by their
-// top 16 bits, then only the bucket holding the wanted ranks is sorted.
+// top 14 bits, then one pass collects the buckets holding both wanted ranks and only those are partly sorted.
+// Four interleaved count tables: neighbouring values often share a bucket, one table would serialise the increments.
 double percentileAbs(const std::vector<float>& g, double pct) {
   if (g.empty()) return 0.0;
   const double pos = pct / 100.0 * static_cast<double>(g.size() - 1);
   const size_t lo = static_cast<size_t>(std::floor(pos));
   const size_t hi = std::min(lo + 1, g.size() - 1);
+  constexpr int kShift = 17;
+  constexpr uint32_t kBuckets = 1u << (31 - kShift);
   thread_local std::vector<uint32_t> counts;
-  counts.assign(1u << 16, 0);
-  for (float v : g) ++counts[absBits(v) >> 15];
-  auto valueAt = [&](size_t rank) {
-    size_t below = 0;
-    uint32_t bucket = 0;
-    while (below + counts[bucket] <= rank) below += counts[bucket++];
-    thread_local std::vector<float> in;
-    in.clear();
-    for (float v : g)
-      if ((absBits(v) >> 15) == bucket) in.push_back(std::abs(v));
-    std::nth_element(in.begin(), in.begin() + static_cast<ptrdiff_t>(rank - below), in.end());
-    return static_cast<double>(in[rank - below]);
-  };
-  const double vlo = valueAt(lo);
-  const double vhi = hi == lo ? vlo : valueAt(hi);
+  counts.assign(4 * kBuckets, 0);
+  const size_t n = g.size();
+  size_t j = 0;
+  for (; j + 4 <= n; j += 4) {
+    ++counts[absBits(g[j]) >> kShift];
+    ++counts[kBuckets + (absBits(g[j + 1]) >> kShift)];
+    ++counts[2 * kBuckets + (absBits(g[j + 2]) >> kShift)];
+    ++counts[3 * kBuckets + (absBits(g[j + 3]) >> kShift)];
+  }
+  for (; j < n; ++j) ++counts[absBits(g[j]) >> kShift];
+  for (uint32_t k = 0; k < kBuckets; ++k) counts[k] += counts[kBuckets + k] + counts[2 * kBuckets + k] + counts[3 * kBuckets + k];
+  size_t below = 0;
+  uint32_t first = 0;
+  while (below + counts[first] <= lo) below += counts[first++];
+  size_t upTo = below + counts[first];
+  uint32_t last = first;
+  while (upTo <= hi) upTo += counts[++last];
+  thread_local std::vector<float> in;
+  in.clear();
+  for (float v : g) {
+    const uint32_t b = absBits(v) >> kShift;
+    if (b >= first && b <= last) in.push_back(std::abs(v));
+  }
+  const auto kLo = in.begin() + static_cast<ptrdiff_t>(lo - below);
+  std::nth_element(in.begin(), kLo, in.end());
+  const double vlo = static_cast<double>(*kLo);
+  const double vhi = hi == lo ? vlo : static_cast<double>(*std::min_element(kLo + 1, in.end()));
   const double t = pos - static_cast<double>(lo);
   return t >= 0.5 ? vhi - (vhi - vlo) * (1.0 - t) : vlo + (vhi - vlo) * t;
 }
@@ -367,7 +382,10 @@ std::vector<double> ghostHist(const std::vector<float>& r) {
   for (float v : r) {
     const double x = v;
     if (!(x >= e.front() && x <= e.back())) continue;
-    int i = static_cast<int>(std::upper_bound(e.begin(), e.end(), x) - e.begin()) - 1;
+    // the bin from the spacing, then moved until e[i] <= x < e[i + 1] like upper_bound
+    int i = std::min(std::max(static_cast<int>((x - e.front()) / 0.02), 0), bins);
+    while (i > 0 && e[static_cast<size_t>(i)] > x) --i;
+    while (i + 1 <= bins && e[static_cast<size_t>(i) + 1] <= x) ++i;
     if (i >= bins) i = bins - 1;
     h[static_cast<size_t>(i)] += 1.0;
   }
@@ -400,7 +418,9 @@ Frame boxBlur(const Frame& in) {
     for (int y = 0; y < h; ++y) {
       const float* s = &a.px[static_cast<size_t>(y) * w];
       float* d = &b.px[static_cast<size_t>(y) * w];
-      for (int x = 0; x < w; ++x) d[x] = (s[std::max(x - 1, 0)] + s[x] + s[std::min(x + 1, w - 1)]) / 3.0f;
+      d[0] = (s[0] + s[0] + s[std::min(1, w - 1)]) / 3.0f;
+      for (int x = 1; x < w - 1; ++x) d[x] = (s[x - 1] + s[x] + s[x + 1]) / 3.0f;
+      if (w > 1) d[w - 1] = (s[w - 2] + s[w - 1] + s[w - 1]) / 3.0f;
     }
     std::swap(a, b);
   }
@@ -437,8 +457,9 @@ GhostFrame::GhostFrame(Frame r, const Frame& smooth) : raw(std::move(r)), width(
       grad[1][static_cast<size_t>(y) * (w - 1) + x] = sp[static_cast<size_t>(y) * w + x + 1] - sp[static_cast<size_t>(y) * w + x];
   for (int a = 0; a < 2; ++a) {
     const double thr = percentileAbs(grad[a], 95.0);  // the strongest 5 % of the edges
-    mask[a].resize(grad[a].size());
-    for (size_t i = 0; i < grad[a].size(); ++i) mask[a][i] = std::abs(grad[a][i]) > thr;
+    edges[a].clear();
+    for (size_t i = 0; i < grad[a].size(); ++i)
+      if (std::abs(grad[a][i]) > thr) edges[a].push_back(static_cast<uint32_t>(i));
   }
 }
 
@@ -454,8 +475,7 @@ bool ghostOf(const GhostFrame& o, const GhostFrame& n, double& f, double& sharpn
   thread_local std::vector<float> r;
   r.clear();
   for (int a = 0; a < 2; ++a)
-    for (size_t i = 0; i < n.grad[a].size(); ++i)
-      if (n.mask[a][i]) r.push_back(o.grad[a][i] / n.grad[a][i]);
+    for (uint32_t i : n.edges[a]) r.push_back(o.grad[a][i] / n.grad[a][i]);
   const std::vector<double> h = ghostHist(r);
   const int i = argmaxFirst(h);
   f = binCentre(i);

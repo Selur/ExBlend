@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <vector>
 
@@ -71,7 +72,7 @@ struct GhostFrame {
   int width = 0;
   int height = 0;
   std::vector<float> grad[2];      // smoothed frame: rows (y+1 - y), columns (x+1 - x)
-  std::vector<unsigned char> mask[2];  // the strongest 5 % of each gradient
+  std::vector<uint32_t> edges[2];  // positions of the strongest 5 % of each gradient, ascending
 };
 
 // (f, sharpness) of n's ghost in o; returns false when there is none.
