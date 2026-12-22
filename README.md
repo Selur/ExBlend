@@ -58,13 +58,13 @@ ExBlendScan(statsfile="movie.exbstats")               # AviSynth+: render all fr
 ```
 exblend.ExBlend(vnode clip[, data statsfile, vnode dclip, int pal=0, float lockthresh=1.0, float ithresh=3.0,
                 int fullscan=1, int compat=0, data override, int disp=1, int compub=2, int decimate=1,
-                int decompix=1, int show=0, data decfile, int decclpix=1, data logfile])
-exblend.Scan(vnode clip[, data statsfile, vnode dclip])
+                int decompix=1, int show=0, data decfile, int decclpix=1, data logfile, int opt=-1])
+exblend.Scan(vnode clip[, data statsfile, vnode dclip, int opt=-1])
 
 ExBlend(clip clip, string "statsfile", clip "dclip", int "pal", float "lockthresh", float "ithresh",
         bool "fullscan", bool "compat", string "override", int "disp", int "compub", bool "decimate",
-        int "decompix", bool "show", string "decfile", int "decclpix", string "logfile")
-ExBlendScan(clip clip, string "statsfile", clip "dclip")
+        int "decompix", bool "show", string "decfile", int "decclpix", string "logfile", int "opt")
+ExBlendScan(clip clip, string "statsfile", clip "dclip", int "opt")
 ```
 
 | Parameter | Default | Meaning |
@@ -84,6 +84,7 @@ ExBlendScan(clip clip, string "statsfile", clip "dclip")
 | `show` | 0 | 1: marks frames from a blend pair with a block in the top left corner (blue for index 1, red for index 2). |
 | `decfile` | none | Writes the output frame numbers of the recovered frames in the decimated clip, as ClipClop command file (`decclpix` = clip index, < 0 for none). |
 | `logfile` | none | Writes events (new/lost sequence, locked, ignored, overrides), the blend pair ratio and one line per frame. |
+| `opt` | -1 | Instruction set: -1 fastest available, 0 C++, 1 SSE2, 2 AVX2, 3 NEON. All give the same output. |
 
 ### Frame properties
 
@@ -194,7 +195,7 @@ for a local MSVC build. Wheel: `pip install .`.
 
 Tests: `test/test_exblend.py` (VapourSynth, synthetic clips with known film frames; runs in CI),
 `test/test_animdeblend.py` (AnimDeblend on synthetic cartoon-like drawings with known blends and ghosts; runs in CI),
-`test/core_test.cpp` (pair metrics against the v1.04 detector code), and on Windows `test/compare_original.py`
+`test/core_test.cpp` (pair metrics against the v1.04 detector code, every instruction set against C++), and on Windows `test/compare_original.py`
 (AviSynth+, port with `compat=true` against the original DLL: decisions, decimated frames file and every output frame)
 and `test/compare_hosts.py` (VapourSynth against AviSynth+ output of the same build).
 

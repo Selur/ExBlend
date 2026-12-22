@@ -38,6 +38,8 @@ struct ScanData {
   VSNode* node = nullptr;   // frames passed on
   VSNode* dnode = nullptr;  // detection clip
   std::shared_ptr<ScanState> state;
+  const KernelSet* kernels = nullptr;
+  bool floatSums = true;
 };
 
 void setPairProps(VSMap* props, const PairRecord& r, const Geometry& g, const VSAPI* vsapi) {
@@ -74,7 +76,7 @@ const VSFrame* VS_CC scanGetFrame(int n, int reason, void* instance, void**, VSF
     PlaneRef planes[4];
     for (int i = 0; i < 4; ++i) planes[i] = planeOf(detFrame(p - 1 + i), 0, vsapi);
     PairRecord r;
-    computePair(planes, g, r);
+    computePair(planes, g, r, *d->kernels, d->floatSums);
     if (p == n) own = r;
     if (st.claim(p)) completed = st.store(p, r) || completed;
   }
@@ -113,6 +115,7 @@ struct ExBlendData {
   Sequence seq;
   Stats stats;
   OutputParams op;
+  const KernelSet* kernels = nullptr;
   bool compat = false;
   bool show = false;
 };
@@ -143,7 +146,7 @@ const VSFrame* VS_CC exblendGetFrame(int n, int reason, void* instance, void**, 
       PlaneRef planes[4];
       for (int i = 0; i < plan.count; ++i) planes[i] = planeOf(src[i], p, vsapi);
       renderPlane(plan, planes, vsapi->getWritePtr(dst, p), vsapi->getStride(dst, p), vsapi->getFrameWidth(dst, p),
-                  vsapi->getFrameHeight(dst, p), fmt.bitsPerSample);
+                  vsapi->getFrameHeight(dst, p), fmt.bitsPerSample, *d->kernels);
     }
     for (const VSFrame* f : src) vsapi->freeFrame(f);
   }
@@ -283,12 +286,14 @@ std::string runScan(VSNode* scanNode, int N, VSCore* core, const VSAPI* vsapi) {
   return w.error;
 }
 
-VSNode* createScanNode(VSNode* node, VSNode* dnode, std::shared_ptr<ScanState> state, VSCore* core,
-                       const VSAPI* vsapi) {
+VSNode* createScanNode(VSNode* node, VSNode* dnode, std::shared_ptr<ScanState> state,
+                       const KernelSet* kernels, bool floatSums, VSCore* core, const VSAPI* vsapi) {
   auto* d = new ScanData();
   d->node = vsapi->addNodeRef(node);
   d->dnode = dnode == node ? d->node : vsapi->addNodeRef(dnode);
   d->state = std::move(state);
+  d->kernels = kernels;
+  d->floatSums = floatSums;
   VSFilterDependency deps[2] = {{d->node, rpGeneral}, {d->dnode, rpGeneral}};
   return vsapi->createVideoFilter2("ExBlendScan", vsapi->getVideoInfo(node), scanGetFrame, scanFree, fmParallel, deps,
                                    d->node == d->dnode ? 1 : 2, d, core);
@@ -309,8 +314,10 @@ void VS_CC scanCreate(const VSMap* in, VSMap* out, void*, VSCore* core, const VS
   if (msg.empty() && dnode) msg = checkDclip(vi, vsapi->getVideoInfo(dnode));
   if (msg.empty() && vi->numFrames < kMinFrames) msg = "clip needs at least 7 frames";
   if (!msg.empty()) return fail(msg);
+  const KernelSet* kernels = selectKernels(static_cast<int>(mapIntOr(in, "opt", -1, vsapi)));
+  if (!kernels) return fail(kOptError);
   auto state = std::make_shared<ScanState>(vi->numFrames, geometryOf(vi), mapString(in, "statsfile", vsapi));
-  VSNode* scan = createScanNode(node, dnode ? dnode : node, state, core, vsapi);
+  VSNode* scan = createScanNode(node, dnode ? dnode : node, state, kernels, !state->path().empty(), core, vsapi);
   vsapi->freeNode(node);
   vsapi->freeNode(dnode);
   vsapi->mapConsumeNode(out, "clip", scan, maReplace);
@@ -361,6 +368,8 @@ void VS_CC exblendCreate(const VSMap* in, VSMap* out, void*, VSCore* core, const
   if (d->op.decompix != 1 && d->op.decompix != 2) return fail("decompix must be 1 or 2");
   if (decclpix > 255) return fail("decclpix must be 255 or less");
   if (opt.compat && vi->format.bitsPerSample != 8) return fail("compat=1 needs 8-bit input");
+  d->kernels = selectKernels(static_cast<int>(mapIntOr(in, "opt", -1, vsapi)));
+  if (!d->kernels) return fail(kOptError);
 
   VSNode* det = d->dnode ? d->dnode : d->node;
   const Geometry g = geometryOf(vi);
@@ -379,7 +388,7 @@ void VS_CC exblendCreate(const VSMap* in, VSMap* out, void*, VSCore* core, const
   }
   if (!loaded) {
     auto state = std::make_shared<ScanState>(vi->numFrames, g, statsfile);
-    VSNode* scan = createScanNode(det, det, state, core, vsapi);
+    VSNode* scan = createScanNode(det, det, state, d->kernels, opt.compat || !statsfile.empty(), core, vsapi);
     msg = runScan(scan, vi->numFrames, core, vsapi);
     vsapi->freeNode(scan);
     if (!msg.empty()) return fail(msg);
@@ -415,13 +424,13 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
   vspapi->configPlugin("io.github.selur.exblend", "exblend", "ExBlend " EXBLEND_VERSION,
                        VS_MAKE_VERSION(EXBLEND_VERSION_MAJOR, EXBLEND_VERSION_MINOR), VAPOURSYNTH_API_VERSION, 0,
                        plugin);
-  vspapi->registerFunction("Scan", "clip:vnode;statsfile:data:opt;dclip:vnode:opt;", "clip:vnode;", scanCreate,
+  vspapi->registerFunction("Scan", "clip:vnode;statsfile:data:opt;dclip:vnode:opt;opt:int:opt;", "clip:vnode;", scanCreate,
                            nullptr, plugin);
   vspapi->registerFunction("ExBlend",
                            "clip:vnode;statsfile:data:opt;dclip:vnode:opt;pal:int:opt;lockthresh:float:opt;"
                            "ithresh:float:opt;fullscan:int:opt;compat:int:opt;override:data:opt;disp:int:opt;"
                            "compub:int:opt;decimate:int:opt;decompix:int:opt;show:int:opt;decfile:data:opt;"
-                           "decclpix:int:opt;logfile:data:opt;",
+                           "decclpix:int:opt;logfile:data:opt;opt:int:opt;",
                            "clip:vnode;", exblendCreate, nullptr, plugin);
   registerAnimDeblend(plugin, vspapi);
 }

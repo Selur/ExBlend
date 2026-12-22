@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "core/kernels.hpp"
+
 namespace exblend {
 
 constexpr int kFilmHints = 3;
@@ -48,11 +50,13 @@ struct Geometry {
 // Detection sums of the frame pair (p, p+1) with neighbours p-1 and p+2.
 struct PairRecord {
   uint64_t md = 0, fd = 0, ld = 0;   // exact integer sums
-  float cmd = 0, cfd = 0, cld = 0;   // v1.04 float accumulation, scaled to metric units
+  float cmd = 0, cfd = 0, cld = 0;   // v1.04 float accumulation, scaled to metric units (0 when not asked for)
 };
 
 // Computes one pair record; frames[0..3] are the luma planes of p-1, p, p+1, p+2 (indices clamped by the caller).
-void computePair(const PlaneRef frames[4], const Geometry& g, PairRecord& out);
+// floatSums: also the v1.04 float sums (8 bit only), needed by compat and the stats file.
+void computePair(const PlaneRef frames[4], const Geometry& g, PairRecord& out,
+                 const KernelSet& k = *selectKernels(-1), bool floatSums = true);
 
 // Metric value of an exact sum in the v1.04 units (percent of the luma range).
 double scaleSum(uint64_t sum, const Geometry& g);
@@ -139,6 +143,6 @@ FramePlan planFrame(const Sequence& seq, const OutputParams& op, int n);
 
 // Pixel operations of a plan for one plane; dst and the sources have the same sample type and size.
 void renderPlane(const FramePlan& plan, const PlaneRef src[4], uint8_t* dst, ptrdiff_t dstStride, int width, int height,
-                 int bits);
+                 int bits, const KernelSet& k = *selectKernels(-1));
 
 }  // namespace exblend

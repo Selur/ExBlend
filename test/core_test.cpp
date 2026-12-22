@@ -109,10 +109,61 @@ void rephaseCases() {
   expect(indexAt(on, false, 25) == IX1 && indexAt(on, false, 27) == IXH, "pair on the cycle rhythm stays", 0);
 }
 
+// Every instruction set against C++: pair sums, float sums and unblended rows for all bit depths and row ends.
+void kernelCases() {
+  const KernelSet& ref = *selectKernels(0);
+  std::mt19937 rng(777);
+  for (int opt = 1; opt <= 3; ++opt) {
+    const KernelSet* k = selectKernels(opt);
+    if (!k) continue;
+    const int before = failures;
+    int cases = 0;
+    for (int bits : {8, 9, 10, 12, 13, 14, 16})
+      for (int w = 1; w <= 90; ++w)
+        for (int kind = 0; kind < 4; ++kind, ++cases) {
+          const int h = 6, bytes = bits > 8 ? 2 : 1, peak = (1 << bits) - 1;
+          const size_t stride = 256;
+          std::vector<std::vector<uint8_t>> f(4, std::vector<uint8_t>(stride * h));
+          for (int i = 0; i < 4; ++i)
+            for (size_t e = 0; e < stride * h / static_cast<size_t>(bytes); ++e) {
+              // 0: any value, 1: extremes, 2: close values, 3: also samples above the nominal peak
+              const int r = static_cast<int>(rng() >> 4);
+              const int v = kind == 0 ? r % (peak + 1) : kind == 1 ? (r % 2) * peak
+                          : kind == 2 ? peak / 2 + (r % 17 - 8) * (peak + 1) / 256 : r % (bytes == 1 ? 256 : 65536);
+              if (bytes == 1)
+                f[static_cast<size_t>(i)][e] = static_cast<uint8_t>(v);
+              else
+                reinterpret_cast<uint16_t*>(f[static_cast<size_t>(i)].data())[e] = static_cast<uint16_t>(v);
+            }
+          PlaneRef p[4];
+          for (int i = 0; i < 4; ++i) p[i] = {f[static_cast<size_t>(i)].data(), static_cast<ptrdiff_t>(stride)};
+          const Geometry g{w, h, bits};
+          PairRecord a, b, c;
+          computePair(p, g, a, ref);
+          computePair(p, g, b, *k);
+          computePair(p, g, c, *k, false);
+          expect(a.md == b.md && a.fd == b.fd && a.ld == b.ld, "SIMD pair sums", bits * 1000 + w);
+          expect(a.cmd == b.cmd && a.cfd == b.cfd && a.cld == b.cld, "SIMD float sums", bits * 1000 + w);
+          expect(a.md == c.md && a.fd == c.fd && a.ld == c.ld && c.cmd == 0, "sums without float sums", bits * 1000 + w);
+          for (int comp = 0; comp < 2; ++comp) {
+            FramePlan plan;
+            plan.kind = comp ? FramePlan::COMPONENT : FramePlan::UNBLEND;
+            plan.count = comp ? 2 : 4;
+            std::vector<uint8_t> da(stride * h, 0xA5), db(stride * h, 0xA5);
+            renderPlane(plan, p, da.data(), static_cast<ptrdiff_t>(stride), w, h, bits, ref);
+            renderPlane(plan, p, db.data(), static_cast<ptrdiff_t>(stride), w, h, bits, *k);
+            expect(da == db, comp ? "SIMD component" : "SIMD unblend", bits * 1000 + w);
+          }
+        }
+    std::printf("opt=%d: %d cases, %d failures\n", opt, cases, failures - before);
+  }
+}
+
 }  // namespace
 
 int main() {
   rephaseCases();
+  kernelCases();
   std::mt19937 rng(12345);
   for (int round = 0; round < 40; ++round) {
     // Large frames push the float sums past 2^24 so rounding of the v1.04 accumulation is exercised.
@@ -128,7 +179,15 @@ int main() {
       PlaneRef planes[4];
       for (int i = 0; i < 4; ++i) planes[i] = {f[static_cast<size_t>(p + i)].data(), w};
       PairRecord r;
-      computePair(planes, g, r);
+      computePair(planes, g, r, *selectKernels(0));
+      for (int opt = 1; opt <= 3; ++opt) {
+        const KernelSet* k = selectKernels(opt);
+        if (!k) continue;
+        PairRecord s;
+        computePair(planes, g, s, *k);
+        expect(s.md == r.md && s.fd == r.fd && s.ld == r.ld && s.cmd == r.cmd && s.cfd == r.cfd && s.cld == r.cld,
+               "SIMD equals C++", round);
+      }
       return r;
     };
     // Window frames 0..6 are n-3..n+3; pair (a, a+1) uses frames a-1..a+2, so pair n-2 starts at index 0.

@@ -23,15 +23,46 @@ constexpr int kBad = 235 * 2;
 constexpr int kMin = 16 * 2 - kGap;
 constexpr int kMax = 235 * 2 + kGap;
 
-// Compat: also the v1.04 float sums (only 8 bit, where compat is allowed).
-template <typename P, bool Compat>
-void computePairT(const PlaneRef f[4], const Geometry& g, PairRecord& out) {
-  const int s = g.bits - 8;
-  const int cmin = kClampMin << s, cmax = kClampMax << s;
-  const int lim = kLim << s, bad = kBad << s, ymin = kMin << s, ymax = kMax << s;
-  uint64_t smd = 0, sfd = 0, sld = 0;
-  // v1.04 accumulates every pixel into a float, in this order.
-  float wmd = 0.0f, wfd = 0.0f, wld = 0.0f;
+PairLimits limitsOf(int bits) {
+  const int s = bits - 8;
+  return {kClampMin << s, kClampMax << s, kLim << s, kBad << s, kMin << s, kMax << s, bits};
+}
+
+// v1.04 adds every pixel to a float, in frame order. Up to 2^24 such a sum is exact, so whole rows can be added at once;
+// above that every addition rounds and the order matters.
+struct FloatSums {
+  float md = 0.0f, fd = 0.0f, ld = 0.0f;
+
+  void addRow(const PairSums& row, const PairValues& v, int width) {
+    if (exact(md, row.md) && exact(fd, row.fd) && exact(ld, row.ld)) {
+      md += static_cast<float>(row.md);
+      fd += static_cast<float>(row.fd);
+      ld += static_cast<float>(row.ld);
+      return;
+    }
+    float m = md, f = fd, l = ld;
+    for (int x = 0; x < width; ++x) {
+      m += static_cast<float>(v.md[x]);
+      f += static_cast<float>(v.fd[x]);
+      l += static_cast<float>(v.ld[x]);
+    }
+    md = m;
+    fd = f;
+    ld = l;
+  }
+
+ private:
+  static bool exact(float sum, uint64_t row) { return static_cast<double>(sum) + static_cast<double>(row) <= 16777216.0; }
+};
+
+template <typename P>
+void computePairT(const PlaneRef f[4], const Geometry& g, PairRecord& out, const KernelSet& k, bool floatSums) {
+  const PairLimits limits = limitsOf(g.bits);
+  PairSums total;
+  FloatSums fs;
+  std::vector<uint16_t> buffer(floatSums ? static_cast<size_t>(g.width) * 3 : 0);
+  const PairValues values{buffer.data(), buffer.data() + (floatSums ? g.width : 0),
+                          buffer.data() + (floatSums ? 2 * static_cast<size_t>(g.width) : 0)};
   for (int y = 0; y < g.height - 1; y += 2) {
     const P* ra[4];
     const P* rb[4];
@@ -39,43 +70,23 @@ void computePairT(const PlaneRef f[4], const Geometry& g, PairRecord& out) {
       ra[i] = reinterpret_cast<const P*>(f[i].ptr + f[i].stride * y);
       rb[i] = reinterpret_cast<const P*>(f[i].ptr + f[i].stride * (y + 1));
     }
-    for (int x = 0; x < g.width; ++x) {
-      int q[4];
-      for (int i = 0; i < 4; ++i) {
-        const int a = std::min(std::max(static_cast<int>(ra[i][x]), cmin), cmax);
-        const int b = std::min(std::max(static_cast<int>(rb[i][x]), cmin), cmax);
-        q[i] = a + b;
-      }
-      const int fd = std::abs(q[1] - q[2]);
-      const int ld = std::abs(q[0] - q[3]);
-      const int upa = q[1] * 2 - q[0];
-      const int upb = q[2] * 2 - q[3];
-      int md = std::abs(upa - upb) / 2;
-      if (md > lim || upa < ymin || upa > ymax || upb < ymin || upb > ymax) md = bad;
-      smd += static_cast<uint64_t>(md);
-      sfd += static_cast<uint64_t>(fd);
-      sld += static_cast<uint64_t>(ld);
-      if constexpr (Compat) {
-        wmd += md;
-        wfd += fd;
-        wld += ld;
-      }
-    }
+    PairSums row;
+    if constexpr (sizeof(P) == 1)
+      k.pair8(ra, rb, g.width, limits, row, floatSums ? &values : nullptr);
+    else
+      k.pair16(ra, rb, g.width, limits, row, nullptr);
+    total.md += row.md;
+    total.fd += row.fd;
+    total.ld += row.ld;
+    if (floatSums) fs.addRow(row, values, g.width);
   }
-  out.md = smd;
-  out.fd = sfd;
-  out.ld = sld;
-  if constexpr (!Compat) {
-    out.cmd = out.cfd = out.cld = 0.0f;
-    return;
-  }
-  wmd *= 0.5f;
-  wfd *= 0.5f;
-  wld *= 0.5f;
-  const float mx = static_cast<float>(g.width * (g.height / 2)) * 235.0f * static_cast<float>(1 << s);
-  out.cmd = wmd * 100.0f / mx;
-  out.cfd = wfd * 100.0f / mx;
-  out.cld = wld * 100.0f / mx;
+  out.md = total.md;
+  out.fd = total.fd;
+  out.ld = total.ld;
+  const float mx = static_cast<float>(g.width * (g.height / 2)) * 235.0f;
+  out.cmd = fs.md * 0.5f * 100.0f / mx;
+  out.cfd = fs.fd * 0.5f * 100.0f / mx;
+  out.cld = fs.ld * 0.5f * 100.0f / mx;
 }
 
 constexpr uint64_t kFnvOffset = 1469598103934665603ULL;
@@ -478,7 +489,7 @@ class Decider {
 
 template <typename P>
 void renderT(const FramePlan& plan, const PlaneRef src[4], uint8_t* dst, ptrdiff_t dstStride, int width, int height,
-             int bits) {
+             int bits, const KernelSet& k) {
   const int maxv = (1 << bits) - 1;
   for (int y = 0; y < height; ++y) {
     P* d = reinterpret_cast<P*>(dst + dstStride * y);
@@ -489,17 +500,16 @@ void renderT(const FramePlan& plan, const PlaneRef src[4], uint8_t* dst, ptrdiff
         std::memcpy(d, s[0], sizeof(P) * static_cast<size_t>(width));
         break;
       case FramePlan::COMPONENT:
-        for (int x = 0; x < width; ++x) {
-          const int u = std::min(std::max(s[1][x] * 2 - s[0][x], 0), maxv);
-          d[x] = static_cast<P>(u);
-        }
+        if constexpr (sizeof(P) == 1)
+          k.component8(d, s, width, maxv);
+        else
+          k.component16(d, s, width, maxv);
         break;
       case FramePlan::UNBLEND:
-        for (int x = 0; x < width; ++x) {
-          const int ab = std::min(std::max(s[1][x] * 2 - s[0][x], 0), maxv);
-          const int cd = std::min(std::max(s[2][x] * 2 - s[3][x], 0), maxv);
-          d[x] = static_cast<P>((ab + cd + 1) / 2);
-        }
+        if constexpr (sizeof(P) == 1)
+          k.unblend8(d, s, width, maxv);
+        else
+          k.unblend16(d, s, width, maxv);
         break;
     }
   }
@@ -507,11 +517,11 @@ void renderT(const FramePlan& plan, const PlaneRef src[4], uint8_t* dst, ptrdiff
 
 }  // namespace
 
-void computePair(const PlaneRef frames[4], const Geometry& g, PairRecord& out) {
+void computePair(const PlaneRef frames[4], const Geometry& g, PairRecord& out, const KernelSet& k, bool floatSums) {
   if (g.bits == 8)
-    computePairT<uint8_t, true>(frames, g, out);
+    computePairT<uint8_t>(frames, g, out, k, floatSums);
   else
-    computePairT<uint16_t, false>(frames, g, out);
+    computePairT<uint16_t>(frames, g, out, k, false);
 }
 
 double scaleSum(uint64_t sum, const Geometry& g) {
@@ -798,11 +808,11 @@ FramePlan planFrame(const Sequence& seq, const OutputParams& op, int n) {
 }
 
 void renderPlane(const FramePlan& plan, const PlaneRef src[4], uint8_t* dst, ptrdiff_t dstStride, int width, int height,
-                 int bits) {
+                 int bits, const KernelSet& k) {
   if (bits == 8)
-    renderT<uint8_t>(plan, src, dst, dstStride, width, height, bits);
+    renderT<uint8_t>(plan, src, dst, dstStride, width, height, bits, k);
   else
-    renderT<uint16_t>(plan, src, dst, dstStride, width, height, bits);
+    renderT<uint16_t>(plan, src, dst, dstStride, width, height, bits, k);
 }
 
 }  // namespace exblend

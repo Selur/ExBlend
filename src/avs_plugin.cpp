@@ -52,8 +52,8 @@ void reduce(int64_t& a, int64_t& b) {
 // Passes frames through, computes every pair record once and writes the stats file when the clip is done.
 class ScanFilter : public GenericVideoFilter {
  public:
-  ScanFilter(PClip child, PClip det, std::shared_ptr<ScanState> state)
-      : GenericVideoFilter(child), det_(det), state_(std::move(state)) {}
+  ScanFilter(PClip child, PClip det, std::shared_ptr<ScanState> state, const KernelSet* kernels, bool floatSums)
+      : GenericVideoFilter(child), det_(det), state_(std::move(state)), kernels_(kernels), floatSums_(floatSums) {}
 
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment* env) override {
     ScanState& st = *state_;
@@ -75,7 +75,7 @@ class ScanFilter : public GenericVideoFilter {
       PlaneRef planes[4];
       for (int i = 0; i < 4; ++i) planes[i] = planeOf(detFrame(p - 1 + i), PLANAR_Y);
       PairRecord r;
-      computePair(planes, g, r);
+      computePair(planes, g, r, *kernels_, floatSums_);
       if (p == n) own = r;
       if (st.claim(p)) completed = st.store(p, r) || completed;
     }
@@ -98,13 +98,16 @@ class ScanFilter : public GenericVideoFilter {
  private:
   PClip det_;
   std::shared_ptr<ScanState> state_;
+  const KernelSet* kernels_;
+  bool floatSums_;
 };
 
 class ExBlendFilter : public GenericVideoFilter {
  public:
-  ExBlendFilter(PClip child, PClip dclip, Sequence seq, Stats stats, OutputParams op, bool compat, bool show)
+  ExBlendFilter(PClip child, PClip dclip, Sequence seq, Stats stats, OutputParams op, const KernelSet* kernels,
+                bool compat, bool show)
       : GenericVideoFilter(child), dclip_(dclip), seq_(std::move(seq)), stats_(std::move(stats)), op_(op),
-        compat_(compat), show_(show) {
+        kernels_(kernels), compat_(compat), show_(show) {
     if (op_.decimate) {
       vi.num_frames = static_cast<int>(seq_.decimatedToSource.size());
       vi.MulDivFPS(static_cast<unsigned>(seq_.cycle - 1), static_cast<unsigned>(seq_.cycle));
@@ -130,7 +133,7 @@ class ExBlendFilter : public GenericVideoFilter {
         PlaneRef refs[4];
         for (int i = 0; i < plan.count; ++i) refs[i] = planeOf(src[i], pl);
         renderPlane(plan, refs, dst->GetWritePtr(pl), dst->GetPitch(pl), dst->GetRowSize(pl) / bytes,
-                    dst->GetHeight(pl), vi.BitsPerComponent());
+                    dst->GetHeight(pl), vi.BitsPerComponent(), *kernels_);
       }
     }
 
@@ -183,6 +186,7 @@ class ExBlendFilter : public GenericVideoFilter {
   Sequence seq_;
   Stats stats_;
   OutputParams op_;
+  const KernelSet* kernels_;
   bool compat_;
   bool show_;
 };
@@ -212,7 +216,9 @@ AVSValue __cdecl createScan(AVSValue args, void*, IScriptEnvironment* env) {
   if (msg.empty() && vi.num_frames < kMinFrames) msg = "clip needs at least 7 frames";
   if (!msg.empty()) env->ThrowError("ExBlendScan: %s", msg.c_str());
   auto state = std::make_shared<ScanState>(vi.num_frames, geometryOf(vi), args[1].AsString(""));
-  return new ScanFilter(child, det, state);
+  const KernelSet* kernels = selectKernels(args[3].AsInt(-1));
+  if (!kernels) env->ThrowError("ExBlendScan: %s", kOptError);
+  return new ScanFilter(child, det, state, kernels, !state->path().empty());
 }
 
 AVSValue __cdecl createExBlend(AVSValue args, void*, IScriptEnvironment* env) {
@@ -255,6 +261,8 @@ AVSValue __cdecl createExBlend(AVSValue args, void*, IScriptEnvironment* env) {
   if (op.decompix != 1 && op.decompix != 2) env->ThrowError("ExBlend: decompix must be 1 or 2");
   if (decclpix > 255) env->ThrowError("ExBlend: decclpix must be 255 or less");
   if (opt.compat && vi.BitsPerComponent() != 8) env->ThrowError("ExBlend: compat=true needs 8-bit input");
+  const KernelSet* kernels = selectKernels(args[17].AsInt(-1));
+  if (!kernels) env->ThrowError("ExBlend: %s", kOptError);
 
   const Geometry g = geometryOf(vi);
   Stats stats;
@@ -268,7 +276,7 @@ AVSValue __cdecl createExBlend(AVSValue args, void*, IScriptEnvironment* env) {
   }
   if (!loaded) {
     auto state = std::make_shared<ScanState>(vi.num_frames, g, statsfile);
-    PClip scan = new ScanFilter(det, det, state);
+    PClip scan = new ScanFilter(det, det, state, kernels, opt.compat || !statsfile.empty());
     for (int n = 0; n < vi.num_frames; ++n) scan->GetFrame(n, env);
     if (!state->complete()) env->ThrowError("ExBlend: scan incomplete");
     stats = state->stats();
@@ -280,7 +288,8 @@ AVSValue __cdecl createExBlend(AVSValue args, void*, IScriptEnvironment* env) {
   if (!decfile.empty() && !writeDecimatedFile(decfile, seq, decclpix, msg))
     env->ThrowError("ExBlend: %s", msg.c_str());
   if (!logfile.empty() && !writeLogFile(logfile, seq, stats, opt, msg)) env->ThrowError("ExBlend: %s", msg.c_str());
-  return new ExBlendFilter(child, hasD ? det : nullptr, std::move(seq), std::move(stats), op, opt.compat, show);
+  return new ExBlendFilter(child, hasD ? det : nullptr, std::move(seq), std::move(stats), op, kernels,
+                           opt.compat, show);
 }
 
 }  // namespace
@@ -295,10 +304,10 @@ const AVS_Linkage* AVS_linkage = nullptr;
 
 EXBLEND_AVS_EXPORT const char* __stdcall AvisynthPluginInit3(IScriptEnvironment* env, const AVS_Linkage* const vectors) {
   AVS_linkage = vectors;
-  env->AddFunction("ExBlendScan", "c[statsfile]s[dclip]c", createScan, nullptr);
+  env->AddFunction("ExBlendScan", "c[statsfile]s[dclip]c[opt]i", createScan, nullptr);
   env->AddFunction("ExBlend",
                    "c[statsfile]s[dclip]c[pal]i[lockthresh]f[ithresh]f[fullscan]b[compat]b[override]s[disp]i"
-                   "[compub]i[decimate]b[decompix]i[show]b[decfile]s[decclpix]i[logfile]s",
+                   "[compub]i[decimate]b[decompix]i[show]b[decfile]s[decclpix]i[logfile]s[opt]i",
                    createExBlend, nullptr);
   return "ExBlend " EXBLEND_VERSION " - repairs blend-deinterlaced telecined video";
 }

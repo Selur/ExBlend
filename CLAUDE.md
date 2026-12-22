@@ -11,13 +11,17 @@ VapourSynth API 4 (`exblend.ExBlend`, `exblend.Scan`). 8..16 bit integer planar 
   - `computePair()`: detector sums of one frame pair (p, p+1) with neighbours p-1, p+2. The v1.04 7-frame window of
     `Findblend()` is exactly the pairs n-2..n+1, so every frame needs one pair record (`Stats::pair(p)`, p = -2..N).
     Each record holds exact 64-bit sums and the v1.04 float sums (`cmd`/`cfd`/`cld`, per-pixel float accumulation in
-    the original order, 8 bit only since `compat` needs 8 bit) so `compat` needs no rescan. Strict single precision matters (`/fp:precise`,
+    the original order, 8 bit only since `compat` needs 8 bit) so `compat` needs no rescan (skipped, i.e. 0, without `compat` and stats file). Strict single precision matters (`/fp:precise`,
     `-ffp-contract=off`).
   - `buildSequence()`: override parser, the decision pass of v1.04 `GetFrame()` mode 1 run forward over all frames
     (`Decider::decide<T>`, `float` for compat, `double` otherwise), decimation choice of the v1.04 destructor.
     `fdat` bytes have the XBD layout. `pal=-1` runs the pass for both variants and keeps the one with clearly more
     continued cycles (`kAutoMinScore`, `kAutoMinLead`, measured on `G:\clips\blends`), film when undecided.
   - `planFrame()`/`renderPlane()`: which input frames make an output frame (v1.04 mode 2 branches) and the pixel ops.
+- `src/core/kernels.hpp`: row kernels of `computePair()` and `renderPlane()`, one table per instruction set, chosen in
+  `cpu.cpp` (`opt`). `kernels_impl.hpp` holds the algorithm over the vector operations `V` of each `kernels_*.cpp`;
+  up to 12 bit in 16-bit lanes, above in 32-bit lanes. The tables are `constexpr`: nothing may run before the CPU check.
+  Float sums: exact up to 2^24 (whole rows), pixel by pixel above.
 - `src/core/scan.hpp`: `ScanState` collects pair records from any thread in any order; each frame n owns pair n
   (frame 0 also -2, -1; the last frame also N); the stats file is written by the call that completes the clip.
 - `src/vs_plugin.cpp`: `ExBlend` scans in the constructor through an internal `Scan` node with `getFrameAsync`
@@ -37,7 +41,8 @@ VapourSynth API 4 (`exblend.ExBlend`, `exblend.Scan`). 8..16 bit integer planar 
 ## Tests
 
 - `build.bat` builds `build\ExBlend.dll` and `build\core_test.exe` (MSVC 18, static runtime).
-- `test/core_test.cpp`: pair records against the v1.04 detector code on random frames (exact float compare).
+- `test/core_test.cpp`: pair records against the v1.04 detector code on random frames (exact float compare), every
+  instruction set against C++.
 - `test/test_exblend.py`: VapourSynth functional tests on synthetic blend clips (known film frames); runs in CI. Locally
   with Hybrid's VapourSynth: `F:\Hybrid\64bit\Vapoursynth\python.exe -I test\test_exblend.py build\ExBlend.dll`.
 - `test/compare_original.py` (Windows, `F:\Python4Claude\python.exe`): AviSynth+ via `avs2yuv64`, port with

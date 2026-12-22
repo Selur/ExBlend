@@ -236,6 +236,33 @@ def main():
         lines = [l for l in f if l.strip() and not l.startswith("#")]
     check(len(lines) >= clip.num_frames // 5 - 3, "decimated frames file lists the recovered frames (%d)" % len(lines))
 
+    # Every instruction set gives the same frames, metrics and stats file as the C++ path.
+    levels = []
+    for opt in (1, 2, 3):
+        try:
+            core.exblend.Scan(clip, opt=opt)
+            levels.append(opt)
+        except vs.Error as e:
+            check("opt must be" in str(e), "opt=%d is rejected as not available" % opt)
+
+    def result(c, **args):
+        path = os.path.join(tmp, "opt.stats")
+        if os.path.exists(path):
+            os.remove(path)
+        out = []
+        for f in core.exblend.ExBlend(c, statsfile=path, **args).frames():
+            out.append((f.props["ExBlendMD"], f.props["ExBlendFD"], [bytes(f[p]) for p in range(f.format.num_planes)]))
+        with open(path, "rb") as f:
+            return out, f.read()
+
+    for fmt in (vs.YUV420P8, vs.YUV420P10, vs.YUV420P16):
+        c = core.resize.Point(clip, format=fmt)[:80]
+        for args in (dict(), dict(disp=3)) + ((dict(compat=1),) if fmt == vs.YUV420P8 else ()):
+            want = result(c, opt=0, **args)
+            for opt in [-1] + levels:
+                check(result(c, opt=opt, **args) == want, "%s opt=%d %s equals C++" % (c.format.name, opt, args))
+    expect_error(lambda: core.exblend.ExBlend(clip, opt=4), "opt range", "opt must be")
+
     # Argument and format checks.
     expect_error(lambda: core.exblend.ExBlend(clip, pal=2), "pal range", "pal")
     expect_error(lambda: core.exblend.ExBlend(clip, disp=4, decimate=0), "disp=4 needs decimation", "disp=4")
