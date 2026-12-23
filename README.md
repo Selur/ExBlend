@@ -25,6 +25,24 @@ is delivered and keeps the measurements in a **stats file**. The stats file hold
 `pal`, `lockthresh`, `ithresh`, `fullscan`, `compat` and the override file can be changed without a new scan. A
 changed clip (other frame count, size, depth or content of three sample frames) is rescanned automatically.
 
+Dotted lines show which parameter controls which step:
+
+```mermaid
+flowchart TD
+    IN["Clip or dclip"] --> SCAN["Scan: measure every<br/>pair of frames"]
+    SCAN --> STATS["Measurements of<br/>the whole clip"]
+    STATS --> DECIDE["Decision pass:<br/>find the blend pairs"]
+    DECIDE --> DROP["Choose the frame to<br/>drop in each cycle"]
+    DROP --> OUT["Copy good frames,<br/>replace blend frames"]
+
+    P1(["dclip"]) -.-> SCAN
+    P1 -.-> OUT
+    P2(["statsfile"]) -.-> STATS
+    P3(["pal, lockthresh, ithresh,<br/>fullscan, compat, override"]) -.-> DECIDE
+    P4(["decimate"]) -.-> DROP
+    P5(["disp, compub, decompix"]) -.-> OUT
+```
+
 ## Usage
 
 VapourSynth:
